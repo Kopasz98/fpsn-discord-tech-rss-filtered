@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RSS -> Discord. Ugyanez a fájl van mind a hét repóban; az eltérés a config.json.
+"""RSS -> Discord. A négy szűrt repóban ugyanez a fájl van; az eltérés a config.json.
 
 Próbafuttatás küldés és mentés nélkül:  python rss_to_discord.py --dry-run
 """
@@ -47,25 +47,58 @@ class DiscordError(Exception):
 
 # ---------- kulcsszavak ----------
 
+def same_quotes(text):
+    return text.replace("’", "'")
+
+
 def build_pattern(words, flags=0):
     if not words:
         return None
-    alternatives = "|".join(re.escape(w) for w in sorted(set(words), key=len, reverse=True))
-    return re.compile(rf"(?<!\w)(?:{alternatives}){SUFFIX}(?!\w)", flags)
+    # A szó végi * bármilyen folytatást elfogad: "megjelen*" -> megjelent, megjelenés.
+    alternatives = "|".join(
+        re.escape(same_quotes(w[:-1])) + r"\w*" if w.endswith("*")
+        else re.escape(same_quotes(w)) + SUFFIX
+        for w in sorted(set(words), key=len, reverse=True))
+    return re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)", flags)
 
 
 def build_filter(config):
+    """Sajtóhírek szűrője. Ha van "events" lista, a címben téma ÉS esemény is kell."""
     include = build_pattern(config.get("include"), re.IGNORECASE)
     include_case = build_pattern(config.get("include_case_sensitive"))
+    events = build_pattern(config.get("events"), re.IGNORECASE)
     exclude = build_pattern(config.get("exclude"), re.IGNORECASE)
+    exclude_title = build_pattern(config.get("exclude_title"), re.IGNORECASE)
+    wanted = [p for p in (include, include_case) if p]
 
-    def is_relevant(text):
-        wanted = [p for p in (include, include_case) if p]
-        if wanted and not any(p.search(text) for p in wanted):
+    def is_relevant(title, summary=""):
+        title = same_quotes(title)
+        text = f"{title} {same_quotes(summary)}"
+        topic_text = title if events else text
+        if wanted and not any(p.search(topic_text) for p in wanted):
             return False
-        return not (exclude and exclude.search(text))
+        if events and not events.search(title):
+            return False
+        return not ((exclude and exclude.search(text)) or
+                    (exclude_title and exclude_title.search(title)))
 
     return is_relevant
+
+
+def build_official(config):
+    """Hivatalos források: cím -> (szűrő, a hír elé írt név). Itt nem kell téma és esemény."""
+    noise = build_pattern(config.get("official_exclude"), re.IGNORECASE)
+
+    def make(feed):
+        only = build_pattern(feed.get("only"), re.IGNORECASE)
+
+        def is_relevant(title, summary=""):
+            title = same_quotes(title)
+            return not (only and not only.search(title)) and not (noise and noise.search(title))
+
+        return is_relevant, feed.get("name", "")
+
+    return {feed["url"]: make(feed) for feed in config.get("official_feeds", [])}
 
 
 def plain_text(value):
@@ -145,12 +178,14 @@ def published_at(entry):
     return calendar.timegm(stamp) if stamp else None
 
 
-def collect(results, items, known_feeds, migrating, is_relevant, per_feed, now, today):
+def collect(results, items, known_feeds, migrating, is_relevant, per_feed, now, today,
+            official=None):
     """Kiválogatja a küldendő híreket; a már ismerteket frissíti a tárolóban."""
     refresh_before = (date.fromisoformat(today) - timedelta(days=REFRESH_DAYS)).isoformat()
     candidates, queued = [], set()
     for url, entries, _ in results:
         new_feed = migrating or url not in known_feeds
+        relevant, name = (official or {}).get(url, (is_relevant, ""))
         for position, entry in enumerate(entries):
             link, title = entry.get("link"), plain_text(entry.get("title"))
             if not link or not title:
@@ -170,8 +205,10 @@ def collect(results, items, known_feeds, migrating, is_relevant, per_feed, now, 
                 continue
             if position >= per_feed or keys[0] in queued:
                 continue
-            if not is_relevant(f"{title} {plain_text(entry.get('summary'))}"):
+            if not relevant(title, plain_text(entry.get("summary"))):
                 continue
+            if name and name.lower() not in title.lower():
+                title = f"{name}: {title}"  # a Steam-címekből hiányzik a játék neve
             queued.add(keys[0])
             candidates.append({"key": keys[0], "title": title, "link": link,
                                "time": min(stamp or now, now)})
@@ -225,7 +262,8 @@ def main():
 
     now, today = time.time(), date.today().isoformat()
     items, known_feeds, migrating = load_state(today)
-    feeds = list(dict.fromkeys(config["feeds"]))
+    official = build_official(config)
+    feeds = list(dict.fromkeys([*official, *config["feeds"]]))
 
     with ThreadPoolExecutor(FETCH_WORKERS) as pool:
         results = list(pool.map(fetch, feeds))
@@ -234,7 +272,7 @@ def main():
         print(f"Nem elérhető forrás: {url} ({error})")
 
     candidates = collect(results, items, known_feeds, migrating, build_filter(config),
-                         config["max_per_feed"], now, today)
+                         config["max_per_feed"], now, today, official)
     # Ha túl sok a hír, a legfrissebbek mennek ki; a többi a következő futásra marad.
     candidates.sort(key=lambda p: p["time"], reverse=True)
     posts = sorted(candidates[:config["max_per_run"]], key=lambda p: p["time"])
