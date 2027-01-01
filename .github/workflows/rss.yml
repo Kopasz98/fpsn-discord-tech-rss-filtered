@@ -8,42 +8,51 @@ on:
 permissions:
   contents: write
 
+# Egyszerre csak egy futás, különben ugyanaz a hír kétszer is kimehetne.
+concurrency:
+  group: rss
+  cancel-in-progress: false
+
 jobs:
   rss:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
-          persist-credentials: true
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: "3.10"
+          python-version: "3.13"
 
       - name: Install dependencies
-        run: pip install feedparser requests
+        run: pip install "feedparser>=6.0.11,<7" "requests>=2.32,<3"
 
       - name: Run RSS to Discord
+        timeout-minutes: 12
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: python rss_to_discord.py
 
-      - name: Commit posted cache
+      # Hiba után is ment, hogy a már elküldött hírek ne menjenek ki újra.
+      - name: Save posted cache
+        if: always()
         run: |
-          if [ -f posted.json ]; then
-            git config user.name "github-actions"
-            git config user.email "github-actions@github.com"
-            git add posted.json
-            git commit -m "Update posted cache" || echo "No changes to commit"
-          else
-            echo "posted.json not found, nothing to commit"
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add posted.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
           fi
-
-      - name: Push changes
-        run: |
-          git pull --rebase
-          git push || echo "Push failed (branch protection or permissions)."
+          git commit -m "Update posted cache"
+          for attempt in 1 2 3; do
+            git push && exit 0
+            git pull --rebase
+          done
+          echo "::error::A posted.json mentése nem sikerült"
+          exit 1
